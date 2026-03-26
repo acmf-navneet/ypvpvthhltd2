@@ -1,0 +1,211 @@
+name: Build, Push to ECR, and Deploy to EC2
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      PUBLIC_ECR_REPOSITORY_URI: public.ecr.aws/c4d3l3m6/ypvpvthhltd2
+      IMAGE_TAG: latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v3
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v3
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: '22' # Or the version in your package.json
+
+     # - name: Determine Build tool and run build
+      #  run: |
+       #   if [ -f "gradlew" ]; then
+        #     chmod +x gradlew
+         #   ./gradlew jibDockerBuild -Pprod -x test -x javadoc -x integrationTest --configure-on-demand
+          #else
+           # chmod +x mvnw
+            #./mvnw -Pprod verify jib:dockerBuild -DskipTests -Dmaven.javadoc.skip=true -DskipITs -C
+          #fi
+
+      - name: Determine Build tool and run build
+        run: |
+          if [ -f "gradlew" ]; then
+             chmod +x gradlew
+             # Explicitly run the webapp build before jib
+             ./gradlew -Pprod clean webapp -x test
+             ./gradlew jibDockerBuild -Pprod -x test -x javadoc -x integrationTest -Djib.to.image=ypvpvthhltd2:latest
+          elif [ -f "mvnw" ]; then
+             chmod +x mvnw
+             # Ensure Maven builds the production assets first
+             ./mvnw -Pprod clean package -DskipTests -Dmaven.javadoc.skip=true
+             # Then let Jib create the image from the packaged classes
+             ./mvnw jib:dockerBuild -Pprod -DskipTests -Djib.to.image=ypvpvthhltd2:latest
+          elif [ -f "pom.xml" ]; then
+             # Fallback when Maven wrapper isn't committed
+             mvn -Pprod clean package -DskipTests -Dmaven.javadoc.skip=true
+             mvn jib:dockerBuild -Pprod -DskipTests -Djib.to.image=ypvpvthhltd2:latest
+          else
+             echo "No supported build files found (gradlew/mvnw/pom.xml)"
+             exit 1
+          fi
+
+          docker image inspect ypvpvthhltd2:latest >/dev/null 2>&1 || {
+            echo "Expected image ypvpvthhltd2:latest not found after build"
+            docker images
+            exit 1
+          }
+
+      - name: Set up Docker
+        uses: docker/setup-buildx-action@v2
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ secrets.AWS_REGION }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+      - name: Log in to Amazon ECR Public
+        run: |
+          aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws
+
+      - name: Ensure ECR Public repository exists
+        run: |
+          aws ecr-public describe-repositories \
+            --repository-names ypvpvthhltd2 \
+            --region us-east-1 \
+          || aws ecr-public create-repository \
+            --repository-name ypvpvthhltd2 \
+            --region us-east-1
+
+      - name: Build and Push Docker Image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          docker tag ypvpvthhltd2 public.ecr.aws/c4d3l3m6/ypvpvthhltd2:latest
+          docker push public.ecr.aws/c4d3l3m6/ypvpvthhltd2:latest
+
+  deploy-to-ec2:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+      PUBLIC_ECR_REPOSITORY_URI: public.ecr.aws/c4d3l3m6/ypvpvthhltd2:latest
+      ECR_REPOSITORY: ypvpvthhltd2
+      IMAGE_TAG: latest
+
+    steps:
+      - name: Checkout the repository
+        uses: actions/checkout@v3
+
+      - name: SSH into EC2 and Deploy Docker Image
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_PRIVATE_KEY }}" > ~/.ssh/ec2-keypair.pem
+          chmod 600 ~/.ssh/ec2-keypair.pem
+          ssh-keyscan -H ${{ secrets.EC2_IP }} >> ~/.ssh/known_hosts
+          ssh -o StrictHostKeyChecking=no -i ~/.ssh/ec2-keypair.pem ec2-user@${{ secrets.EC2_IP }} <<EOF
+
+            sudo dnf update -y
+            sudo dnf install -y docker git
+            sudo systemctl start docker
+            sudo systemctl enable docker
+            sudo usermod -aG docker ec2-user
+            newgrp docker
+
+            if ! command -v aws &> /dev/null; then
+              sudo apt install -y awscli
+            fi
+
+            #DOCKER_COMPOSE_VERSION="2.20.2"
+            #sudo rm -f /usr/local/bin/docker-compose
+            #sudo curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+            #sudo chmod +x /usr/local/bin/docker-compose
+            #docker-compose --version
+
+            docker network inspect app-network >/dev/null 2>&1 || docker network create app-network
+            if ! docker ps | grep -q postgres; then
+              docker run -d \
+                --name postgres \
+                --network app-network \
+                -e POSTGRES_USER=platform_admin \
+                -e POSTGRES_PASSWORD=strongpassword \
+                -e POSTGRES_DB=postgres \
+                -p 5432:5432 \
+                -v pgdata:/var/lib/postgresql/data \
+                postgres:17
+            fi
+
+            # Wait for Postgres to be ready
+            until docker exec postgres pg_isready -U platform_admin >/dev/null 2>&1; do
+              echo "Waiting for Postgres..."
+              sleep 2
+            done
+
+            docker exec postgres psql -U platform_admin -d postgres -tAc \
+            "SELECT 1 FROM pg_database WHERE datname='ypvpvthhltd2'" \
+            | grep -q 1 || docker exec postgres psql -U platform_admin -d postgres -c \
+            "CREATE DATABASE ypvpvthhltd2;"
+
+            # Create user if it does not exist
+            docker exec postgres psql -U platform_admin -d postgres -tAc \
+            "SELECT 1 FROM pg_roles WHERE rolname='ypvpvthhltd2_user'" \
+            | grep -q 1 || docker exec postgres psql -U platform_admin -d postgres -c \
+            "CREATE USER ypvpvthhltd2_user;"
+
+            docker exec postgres psql -U platform_admin -d postgres -c \
+            "ALTER USER ypvpvthhltd2_user WITH PASSWORD 'ypvpvthhltd2_pass';"
+
+            # Grant privileges (safe to re-run)
+            docker exec postgres psql -U platform_admin -d postgres -c \
+            "GRANT ALL PRIVILEGES ON DATABASE ypvpvthhltd2 TO ypvpvthhltd2_user;"
+
+            docker exec postgres psql -U platform_admin -d ypvpvthhltd2 -c \
+            "ALTER SCHEMA public OWNER TO ypvpvthhltd2_user;"
+
+            docker pull public.ecr.aws/c4d3l3m6/ypvpvthhltd2:latest
+
+            docker rm -f ypvpvthhltd2 || true
+
+            if [ -d "ypvpvthhltd2/.git" ]; then
+              cd ypvpvthhltd2
+              git pull origin main
+            else
+              git clone https://github.com/acmf-navneet/ypvpvthhltd2
+              cd ypvpvthhltd2
+            fi
+
+            #docker-compose down
+            #docker-compose up -d --force-recreate
+
+            docker run -d \
+            --name ypvpvthhltd2 \
+            --network app-network \
+            -p 8027:8027 \
+            --restart unless-stopped \
+            -e SPRING_PROFILES_ACTIVE=prod \
+            -e SERVER_SERVLET_SESSION_COOKIE_SECURE=false \
+            -e JHIPSTER_SECURITY_AUTHENTICATION_JWT_BASE64_SECRET=YzNmZGM5NzQyMzU4MGQ4NDM4NjgwOTc0ZWU3OTlmMjE5YjYwZGIwN2UyZTU1NjgwYThhZmI2N2UzZTAxZGU2Yzc2Y2VlODQ5N2IyNzhjNDY4ZGI2ZmMzNjI1YTA5OTk4ODg1ZTVlODdkNDU4NTI1MzM4MmZjYmE4ZTE3MGE2ZmQ= \
+            -e SPRING_CLOUD_CONFIG_ENABLED=false \
+            -e SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/ypvpvthhltd2 \
+            -e SPRING_DATASOURCE_USERNAME=ypvpvthhltd2_user \
+            -e SPRING_DATASOURCE_PASSWORD=ypvpvthhltd2_pass \
+            -e EUREKA_CLIENT_ENABLED=false \
+            -e SPRING_CLOUD_DISCOVERY_ENABLED=false \
+            public.ecr.aws/c4d3l3m6/ypvpvthhltd2:latest
+          EOF
